@@ -1,0 +1,21 @@
+[package]
+name = "math-universe"
+version = "0.3.3"
+description = "Math Universe — cuaderno matemático local"
+authors = ["Math Universe"]
+edition = "2021"
+
+[lib]
+name = "math_universe_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
