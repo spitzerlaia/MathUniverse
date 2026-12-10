@@ -23,7 +23,7 @@ export interface Point {
 
 export interface BoardElement {
   id: string;
-  type: 'stroke' | 'text';
+  type: 'stroke' | 'text' | 'graph';
   x: number;
   y: number;
   color?: string;
@@ -36,4 +36,9 @@ export interface BoardElement {
   fontSize?: number;
   fontFamily?: string;
   textColor?: string;
+  /** Graph elements: the equation typed in the graph bar. */
+  expression?: string;
+  visible?: boolean;
+  /** Zoom (px per unit) at which a stroke was drawn, so it scales with the graph. */
+  zoom?: number;
 }

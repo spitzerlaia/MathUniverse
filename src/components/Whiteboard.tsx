@@ -1,10 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { BoardElement, Page, Point } from '../types';
 import { api } from '../api';
 import { MathLiveBox, type MathLiveHandle } from './MathLiveBox';
 import { RenderedText } from './RenderedText';
+import { compileEquation, plotEquation } from './graphMath';
 
 const COLORS = ['#e2e8f0', '#818cf8', '#22d3ee', '#34d399', '#fbbf24', '#fb7185'];
+const GRAPH_COLORS = ['#22d3ee', '#fbbf24', '#f472b6', '#34d399', '#818cf8', '#fb7185'];
+const GRAPH_EXAMPLES = ['y = x^2', 'y = sin(x)', 'y = 1/x', 'x^2 + y^2 = 9', 'y = e^x', 'x = 3'];
+
+function niceStep(raw: number): number {
+  const power = Math.pow(10, Math.floor(Math.log10(Math.max(raw, 1e-6))));
+  for (const mult of [1, 2, 5, 10]) {
+    if (mult * power >= raw - 1e-9) return mult * power;
+  }
+  return 10 * power;
+}
 
 const MATRIX_SNIPPETS = [
   { label: '2×2', latex: '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}' },
@@ -22,6 +33,7 @@ function sanitize(value: string): BoardElement[] {
     return parsed.filter((el): el is BoardElement => {
       if (el === null || typeof el !== 'object' ||
           typeof el.id !== 'string' || typeof el.type !== 'string') return false;
+      if (el.type === 'graph' && typeof el.expression !== 'string') return false;
       if (seen.has(el.id)) return false;
       seen.add(el.id);
       return true;
@@ -51,6 +63,13 @@ export function Whiteboard({ page }: Props) {
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [canvasSize, setCanvasSize] = useState({ w: 900, h: 600 });
+  const [showGrid, setShowGrid] = useState(true);
+  const [graphPanelOpen, setGraphPanelOpen] = useState(false);
+  const [scale, setScale] = useState(40); // pixels per math unit
+  // Text is stored at the reference zoom (40 px/u) and scaled with the graph.
+  const textZoom = scale / 40;
+  const [draft, setDraft] = useState('');
+  const [graphError, setGraphError] = useState('');
   const [styleOpen, setStyleOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [matrixOpen, setMatrixOpen] = useState(false);
@@ -66,6 +85,8 @@ export function Whiteboard({ page }: Props) {
   const panningRef = useRef<{ clientX: number; clientY: number; x: number; y: number } | null>(null);
   const mathRefs = useRef<Record<string, MathLiveHandle | null>>({});
   const firstRender = useRef(true);
+  const centeredFor = useRef<string | null>(null);
+  const viewLoadedFor = useRef<string | null>(null);
   const holdDelay = useRef<number | null>(null);
   const holdTimer = useRef<number | null>(null);
   const [history, setHistory] = useState<BoardElement[][]>([]);
@@ -73,7 +94,6 @@ export function Whiteboard({ page }: Props) {
 
   useEffect(() => {
     setElements(sanitize(page.elements));
-    setPan({ x: 0, y: 0 });
     setHistory([]);
     setRedo([]);
     firstRender.current = true;
@@ -110,6 +130,48 @@ export function Whiteboard({ page }: Props) {
     return () => query.removeEventListener('change', onChange);
   }, []);
 
+  // Graph view settings are per page (equations themselves live in page.elements).
+  useEffect(() => {
+    viewLoadedFor.current = null;
+    try {
+      const raw = localStorage.getItem(`mu_graph_view_${page.id}`);
+      if (raw) {
+        const saved = JSON.parse(raw) as { scale?: number; showGrid?: boolean };
+        if (typeof saved.scale === 'number' && Number.isFinite(saved.scale)) {
+          setScale(Math.min(400, Math.max(5, saved.scale)));
+        }
+        if (typeof saved.showGrid === 'boolean') setShowGrid(saved.showGrid);
+      }
+    } catch { /* ignored */ }
+    viewLoadedFor.current = page.id;
+  }, [page.id]);
+
+  useEffect(() => {
+    if (viewLoadedFor.current !== page.id) return;
+    try {
+      localStorage.setItem(`mu_graph_view_${page.id}`, JSON.stringify({ scale, showGrid }));
+    } catch { /* ignored */ }
+  }, [page.id, scale, showGrid]);
+
+  useEffect(() => {
+    if (!graphPanelOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setGraphPanelOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [graphPanelOpen]);
+
+  // Start with the origin in the middle of the canvas so the axes are visible.
+  // Read the laid-out size directly: the ResizeObserver state may still be the
+  // default placeholder when effects first run (and StrictMode runs them twice).
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || !el.clientWidth || !el.clientHeight || centeredFor.current === page.id) return;
+    centeredFor.current = page.id;
+    setPan({ x: el.clientWidth / 2, y: el.clientHeight / 2 });
+  }, [page.id]);
+
   const stopHold = useCallback(() => {
     if (holdDelay.current) { window.clearTimeout(holdDelay.current); holdDelay.current = null; }
     if (holdTimer.current) { window.clearInterval(holdTimer.current); holdTimer.current = null; }
@@ -143,11 +205,13 @@ export function Whiteboard({ page }: Props) {
   };
 
   const eraseAt = (p: Point) => {
-    const radius = Math.max(12, size * 2);
     let changed = false;
     const kept: BoardElement[] = [];
     for (const el of elements) {
       if (el.type !== 'stroke') { kept.push(el); continue; }
+      const k = scale / (el.zoom ?? 40);
+      const center = { x: p.x / k, y: p.y / k };
+      const radius = Math.max(12, size * 2) / k;
       const points = el.points ?? [];
       let run: Point[] = [];
       let fragment = 0;
@@ -161,7 +225,7 @@ export function Whiteboard({ page }: Props) {
         run = [];
       };
       for (const pt of points) {
-        if (Math.hypot(pt.x - p.x, pt.y - p.y) < radius) { changed = true; flush(); }
+        if (Math.hypot(pt.x - center.x, pt.y - center.y) < radius) { changed = true; flush(); }
         else run.push(pt);
       }
       flush();
@@ -188,7 +252,10 @@ export function Whiteboard({ page }: Props) {
     if (tool === 'pen') {
       setCursor(p);
       pushHistory(elements);
-      drawingRef.current = { id: crypto.randomUUID(), type: 'stroke', x: 0, y: 0, points: [p], color, width: size };
+      drawingRef.current = {
+        id: crypto.randomUUID(), type: 'stroke', x: 0, y: 0,
+        points: [p], color, width: size, zoom: scale,
+      };
       return;
     }
     if (tool === 'eraser') {
@@ -200,9 +267,9 @@ export function Whiteboard({ page }: Props) {
     }
     if (tool === 'text') {
       const id = crypto.randomUUID();
-      const boxW = Math.min(340, Math.max(180, canvasSize.w - 80));
+      const boxW = Math.min(340, Math.max(180, canvasSize.w - 80)) / textZoom;
       commit([...elements, {
-        id, type: 'text', x: p.x, y: p.y,
+        id, type: 'text', x: p.x / textZoom, y: p.y / textZoom,
         text: '',
         mode: 'latex', fontSize: 15, fontFamily: 'Inter, sans-serif', textColor: '#e8edf8',
         boxW, boxH: 140,
@@ -222,7 +289,7 @@ export function Whiteboard({ page }: Props) {
     if (resizingRef.current) {
       const r = resizingRef.current;
       setElements((prev) => prev.map((el) => el.id === r.id
-        ? { ...el, boxW: Math.max(160, r.w + p.x - r.x), boxH: Math.max(70, r.h + p.y - r.y) }
+        ? { ...el, boxW: Math.max(160, r.w + (p.x - r.x) / textZoom), boxH: Math.max(70, r.h + (p.y - r.y) / textZoom) }
         : el));
       return;
     }
@@ -230,7 +297,7 @@ export function Whiteboard({ page }: Props) {
     if (draggingRef.current) {
       const d = draggingRef.current;
       setElements((prev) => prev.map((el) => el.id === d.id
-        ? { ...el, x: p.x - d.dx, y: p.y - d.dy }
+        ? { ...el, x: (p.x - d.dx) / textZoom, y: (p.y - d.dy) / textZoom }
         : el));
       return;
     }
@@ -273,14 +340,17 @@ export function Whiteboard({ page }: Props) {
     if (!elements.length) return { minX: 0, minY: 0, maxX: 600, maxY: 400 };
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const el of elements) {
+      if (el.type === 'graph') continue;
       if (el.type === 'stroke') {
+        const k = scale / (el.zoom ?? 40);
         for (const p of el.points ?? []) {
-          minX = Math.min(minX, p.x); minY = Math.min(minY, p.y);
-          maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y);
+          minX = Math.min(minX, p.x * k); minY = Math.min(minY, p.y * k);
+          maxX = Math.max(maxX, p.x * k); maxY = Math.max(maxY, p.y * k);
         }
       } else {
-        minX = Math.min(minX, el.x); minY = Math.min(minY, el.y);
-        maxX = Math.max(maxX, el.x + (el.boxW ?? 340)); maxY = Math.max(maxY, el.y + (el.boxH ?? 140));
+        minX = Math.min(minX, el.x * textZoom); minY = Math.min(minY, el.y * textZoom);
+        maxX = Math.max(maxX, (el.x + (el.boxW ?? 340)) * textZoom);
+        maxY = Math.max(maxY, (el.y + (el.boxH ?? 140)) * textZoom);
       }
     }
     if (!Number.isFinite(minX)) return { minX: 0, minY: 0, maxX: 600, maxY: 400 };
@@ -311,9 +381,41 @@ export function Whiteboard({ page }: Props) {
   const miniScale = Math.min(160 / Math.max(1, mini.maxX - mini.minX), 100 / Math.max(1, mini.maxY - mini.minY));
   const miniPoint = (x: number, y: number) => ({ x: (x - mini.minX) * miniScale, y: (y - mini.minY) * miniScale });
 
+  // Coordinate system: math (0,0) sits at world (0,0); y grows upward on screen.
+  const mathView = {
+    minX: viewBounds.minX / scale,
+    maxX: viewBounds.maxX / scale,
+    minY: -viewBounds.maxY / scale,
+    maxY: -viewBounds.minY / scale,
+  };
+  const gridStep = niceStep(80 / scale);
+  const gridPx = gridStep * scale;
+  const gridX: number[] = [];
+  const gridY: number[] = [];
+  for (let v = Math.ceil(mathView.minX / gridStep) * gridStep; v <= mathView.maxX + gridStep * 1e-6; v += gridStep) gridX.push(v);
+  for (let v = Math.ceil(mathView.minY / gridStep) * gridStep; v <= mathView.maxY + gridStep * 1e-6; v += gridStep) gridY.push(v);
+  const axisXVisible = viewBounds.minY <= 0 && viewBounds.maxY >= 0;
+  const axisYVisible = viewBounds.minX <= 0 && viewBounds.maxX >= 0;
+  const xLabelY = axisXVisible ? -6 : Math.min(viewBounds.minY + 16, viewBounds.maxY - 4);
+  const yLabelX = axisYVisible ? 6 : Math.min(viewBounds.minX + 6, viewBounds.maxX - 30);
+
+  const plotted = useMemo(() => {
+    const options = { scale, view: viewBounds };
+    const result: { id: string; color: string; d: string }[] = [];
+    for (const el of elements) {
+      if (el.type !== 'graph' || el.visible === false || typeof el.expression !== 'string') continue;
+      const compiled = compileEquation(el.expression);
+      if (!compiled.ok) continue;
+      for (const d of plotEquation(compiled.equation, options)) {
+        result.push({ id: el.id, color: el.color ?? '#22d3ee', d });
+      }
+    }
+    return result;
+  }, [elements, pan, canvasSize, scale]);
+
   const editingEl = editingId ? elements.find((el) => el.id === editingId) ?? null : null;
   const editMode = editingEl?.mode ?? 'latex';
-  const editFontSize = editingEl?.fontSize ?? 15;
+  const editFontSize = (editingEl?.fontSize ?? 15) * textZoom;
   const editFontFamily = editingEl?.fontFamily ?? 'Inter, sans-serif';
   const editTextColor = editingEl?.textColor ?? '#e8edf8';
   const patchEditing = (data: Partial<BoardElement>) => {
@@ -332,25 +434,80 @@ export function Whiteboard({ page }: Props) {
       : x));
   };
 
+  const graphs = elements.filter((el): el is BoardElement & { expression: string } =>
+    el.type === 'graph' && typeof el.expression === 'string');
+
+  const addEquation = (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    const result = compileEquation(draft);
+    if (!result.ok) { setGraphError(result.error); return; }
+    commit([...elements, {
+      id: crypto.randomUUID(), type: 'graph', x: 0, y: 0,
+      expression: draft.trim(),
+      color: GRAPH_COLORS[graphs.length % GRAPH_COLORS.length],
+      visible: true,
+    }]);
+    setDraft('');
+    setGraphError('');
+  };
+
+  const patchGraph = (id: string, data: Partial<BoardElement>) => {
+    commit(elements.map((el) => (el.id === id ? { ...el, ...data } : el)));
+  };
+
+  const removeGraph = (id: string) => commit(elements.filter((el) => el.id !== id));
+
+  const zoomBy = (factor: number, center?: Point) => {
+    const next = Math.min(400, Math.max(5, scale * factor));
+    if (next === scale) return;
+    const cx = center?.x ?? canvasSize.w / 2;
+    const cy = center?.y ?? canvasSize.h / 2;
+    const worldX = cx - pan.x;
+    const worldY = cy - pan.y;
+    setPan({ x: cx - (worldX * next) / scale, y: cy - (worldY * next) / scale });
+    setScale(next);
+  };
+
+  const resetView = () => {
+    setScale(40);
+    setPan({ x: canvasSize.w / 2, y: canvasSize.h / 2 });
+  };
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = el.getBoundingClientRect();
+      zoomBy(event.deltaY < 0 ? 1.12 : 1 / 1.12, {
+        x: event.clientX - rect.left, y: event.clientY - rect.top,
+      });
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [zoomBy]);
+
   // Coloca los toggles de MathLive (teclado y menú) fuera de la caja morada.
   const toggleLayout = editingEl ? (() => {
-    const w = editingEl.boxW ?? 340;
-    const h = editingEl.boxH ?? 140;
+    const ex = editingEl.x * textZoom;
+    const ey = editingEl.y * textZoom;
+    const w = (editingEl.boxW ?? 340) * textZoom;
+    const h = (editingEl.boxH ?? 140) * textZoom;
     const size = 36;
     const gap = 6;
     const pad = 8;
-    const rightSpace = canvasSize.w - (editingEl.x + w + pan.x);
-    const leftSpace = editingEl.x + pan.x;
+    const rightSpace = canvasSize.w - (ex + w + pan.x);
+    const leftSpace = ex + pan.x;
     if (rightSpace >= size + pad) {
-      const x = editingEl.x + w + pad;
-      return { kb: { x, y: editingEl.y }, menu: { x, y: editingEl.y + size + gap } };
+      const x = ex + w + pad;
+      return { kb: { x, y: ey }, menu: { x, y: ey + size + gap } };
     }
     if (leftSpace >= size + pad) {
-      const x = editingEl.x - size - pad;
-      return { kb: { x, y: editingEl.y }, menu: { x, y: editingEl.y + size + gap } };
+      const x = ex - size - pad;
+      return { kb: { x, y: ey }, menu: { x, y: ey + size + gap } };
     }
-    const y = editingEl.y + h + pad;
-    return { kb: { x: editingEl.x, y }, menu: { x: editingEl.x + size + gap, y } };
+    const y = ey + h + pad;
+    return { kb: { x: ex, y }, menu: { x: ex + size + gap, y } };
   })() : undefined;
 
   return (
@@ -372,6 +529,77 @@ export function Whiteboard({ page }: Props) {
         <button className="danger" onClick={() => commit([])} title="Clear page">Clear</button>
         <span className="save-state">{saved ? 'Saved' : 'Saving…'}</span>
       </div>
+
+      {graphPanelOpen && (
+        <>
+          <div className="graph-popup-backdrop" onClick={() => setGraphPanelOpen(false)} />
+          <div className="graph-popup" role="dialog" aria-label="Graph equations">
+            <div className="eq-head">
+              <span className="eq-title">▦ Graph equations</span>
+              <span className="eq-spacer" />
+              <button className="eq-close" title="Close" onClick={() => setGraphPanelOpen(false)}>×</button>
+            </div>
+
+            <div className="eq-chips">
+              {graphs.length === 0 && (
+                <span className="eq-hint">Write an equation below to draw it on the canvas.</span>
+              )}
+              {graphs.map((g) => (
+                <div className="eq-chip" key={g.id}>
+                  <button
+                    className="eq-color"
+                    style={{ background: g.color ?? '#22d3ee' }}
+                    title="Change color"
+                    onClick={() => patchGraph(g.id, {
+                      color: GRAPH_COLORS[(GRAPH_COLORS.indexOf(g.color ?? '') + 1) % GRAPH_COLORS.length],
+                    })}
+                  />
+                  <span className="eq-expr">{g.expression}</span>
+                  <button
+                    className="eq-eye"
+                    title={g.visible === false ? 'Show graph' : 'Hide graph'}
+                    onClick={() => patchGraph(g.id, { visible: g.visible === false })}
+                  >{g.visible === false ? '◌' : '◉'}</button>
+                  <button className="eq-del" title="Remove graph" onClick={() => removeGraph(g.id)}>×</button>
+                </div>
+              ))}
+            </div>
+
+            <form className="eq-entry" onSubmit={addEquation}>
+              <input
+                value={draft}
+                onChange={(e) => { setDraft(e.target.value); setGraphError(''); }}
+                placeholder="y = x^2   ·   y = sin(x)   ·   x^2 + y^2 = 9"
+                spellCheck={false}
+                aria-label="Equation"
+              />
+              <button type="submit" className="eq-plot">Plot</button>
+            </form>
+            {graphError && <div className="eq-error">{graphError}</div>}
+            <div className="eq-examples">
+              <span>Try:</span>
+              {GRAPH_EXAMPLES.map((example) => (
+                <button key={example} onClick={() => { setDraft(example); setGraphError(''); }}>{example}</button>
+              ))}
+            </div>
+
+            <div className="eq-footer">
+              <button
+                className={showGrid ? 'on' : ''}
+                onClick={() => setShowGrid((v) => !v)}
+                title="Show or hide the coordinate grid"
+              >Grid</button>
+              <span className="eq-spacer" />
+              <div className="eq-zoom">
+                <button onClick={() => zoomBy(1 / 1.25)} title="Zoom out">−</button>
+                <span title="Pixels per unit">{Math.round(scale)} px/u</span>
+                <button onClick={() => zoomBy(1.25)} title="Zoom in">+</button>
+                <button onClick={resetView} title="Reset view">⌖</button>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
 
       {isMobile && editingEl && (
         <div
@@ -472,7 +700,6 @@ export function Whiteboard({ page }: Props) {
         style={{
           height: '100%',
           cursor: tool === 'pan' ? 'grab' : tool === 'pen' || tool === 'eraser' ? 'none' : 'crosshair',
-          backgroundPosition: `${pan.x}px ${pan.y}px`,
         }}
         onPointerDown={onDown}
         onPointerMove={onMove}
@@ -480,19 +707,86 @@ export function Whiteboard({ page }: Props) {
         onPointerCancel={onUp}
         onPointerLeave={() => { onUp(); setCursor(null); }}
       >
+        <button
+          className="graph-launch"
+          title="Graph equations"
+          aria-label="Graph equations"
+          aria-haspopup="dialog"
+          aria-expanded={graphPanelOpen}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={() => setGraphPanelOpen(true)}
+        >
+          <span>▦</span>
+          {graphs.length > 0 && <span className="graph-launch-count">{graphs.length}</span>}
+        </button>
         <div className="canvas-content" style={{ transform: `translate(${pan.x}px, ${pan.y}px)` }}>
-        <svg className="strokes" aria-hidden="true">
-          {strokes.map((stroke) => (
-            <polyline
-              key={stroke.id}
-              points={(stroke.points ?? []).map((p) => `${p.x},${p.y}`).join(' ')}
-              fill="none"
-              stroke={stroke.color}
-              strokeWidth={stroke.width}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
+        {showGrid && (
+          <svg className="graph-grid" aria-hidden="true">
+            <defs>
+              {/* 4 dots between each pair of grid lines; none on the lines themselves */}
+              <pattern id="graph-dot-pattern" width={gridPx} height={gridPx} patternUnits="userSpaceOnUse">
+                {[1, 2, 3, 4].flatMap((i) => [1, 2, 3, 4].map((j) => (
+                  <circle key={`${i}-${j}`} cx={(i * gridPx) / 5} cy={(j * gridPx) / 5}
+                    r={1.4} fill="#3a4a70" />
+                )))}
+              </pattern>
+            </defs>
+            <rect x={viewBounds.minX} y={viewBounds.minY}
+              width={canvasSize.w} height={canvasSize.h} fill="url(#graph-dot-pattern)" />
+            {gridX.map((v) => {
+              const wx = v * scale;
+              const major = Math.abs(v / gridStep % 5) < 1e-6;
+              return (
+                <g key={`gx-${v}`}>
+                  <line x1={wx} y1={viewBounds.minY} x2={wx} y2={viewBounds.maxY}
+                    stroke={major ? '#35436a' : '#1d2840'} strokeWidth={1} />
+                  {Math.abs(v) > 1e-9 && (
+                    <text x={wx + 4} y={xLabelY} fill="#6b7a99" fontSize={11}>{Number(v.toPrecision(6))}</text>
+                  )}
+                </g>
+              );
+            })}
+            {gridY.map((v) => {
+              const wy = -v * scale;
+              const major = Math.abs(v / gridStep % 5) < 1e-6;
+              return (
+                <g key={`gy-${v}`}>
+                  <line x1={viewBounds.minX} y1={wy} x2={viewBounds.maxX} y2={wy}
+                    stroke={major ? '#35436a' : '#1d2840'} strokeWidth={1} />
+                  {Math.abs(v) > 1e-9 && (
+                    <text x={yLabelX} y={wy - 4} fill="#6b7a99" fontSize={11}>{Number(v.toPrecision(6))}</text>
+                  )}
+                </g>
+              );
+            })}
+            <line x1={0} y1={viewBounds.minY} x2={0} y2={viewBounds.maxY} stroke="#8b9bc0" strokeWidth={1.4} />
+            <line x1={viewBounds.minX} y1={0} x2={viewBounds.maxX} y2={0} stroke="#8b9bc0" strokeWidth={1.4} />
+            {axisXVisible && axisYVisible && (
+              <text x={8} y={-8} fill="#a5b4d4" fontSize={11}>0</text>
+            )}
+          </svg>
+        )}
+        <svg className="graph-curves" aria-hidden="true">
+          {plotted.map(({ id, color, d }, index) => (
+            <path key={`${id}-${index}`} d={d} fill="none" stroke={color}
+              strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round" />
           ))}
+        </svg>
+        <svg className="strokes" aria-hidden="true">
+          {strokes.map((stroke) => {
+            const k = scale / (stroke.zoom ?? 40);
+            return (
+              <polyline
+                key={stroke.id}
+                points={(stroke.points ?? []).map((p) => `${p.x * k},${p.y * k}`).join(' ')}
+                fill="none"
+                stroke={stroke.color}
+                strokeWidth={(stroke.width ?? 4) * k}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            );
+          })}
         </svg>
 
         {(tool === 'pen' || tool === 'eraser') && cursor && (
@@ -509,12 +803,16 @@ export function Whiteboard({ page }: Props) {
         {boxes.map((el) => {
           const editing = editingId === el.id;
           const mode = el.mode ?? 'latex';
-          const fontSize = el.fontSize ?? 15;
+          const baseFontSize = el.fontSize ?? 15;
+          const fontSize = baseFontSize * textZoom;
           const fontFamily = el.fontFamily ?? 'Inter, sans-serif';
           const textColor = el.textColor ?? '#e8edf8';
           const patch = (data: Partial<BoardElement>) =>
             setElements((prev) => prev.map((x) => x.id === el.id ? { ...x, ...data } : x));
-          const boxStyle = { left: el.x, top: el.y, width: el.boxW ?? 340, minHeight: el.boxH ?? 140 };
+          const boxStyle = {
+            left: el.x * textZoom, top: el.y * textZoom,
+            width: (el.boxW ?? 340) * textZoom, minHeight: (el.boxH ?? 140) * textZoom,
+          };
           const controls = (
             <div className="box-tools" onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }}>
               <button
@@ -524,7 +822,11 @@ export function Whiteboard({ page }: Props) {
                   e.preventDefault();
                   const p = pointFrom(e);
                   pushHistory(elements);
-                  draggingRef.current = { id: el.id, dx: p.x - el.x, dy: p.y - el.y };
+                  draggingRef.current = {
+                    id: el.id,
+                    dx: p.x - el.x * textZoom,
+                    dy: p.y - el.y * textZoom,
+                  };
                   try { canvasRef.current?.setPointerCapture(e.pointerId); } catch { /* ignored */ }
                 }}
               >⠿</button>
@@ -578,7 +880,11 @@ export function Whiteboard({ page }: Props) {
           }
 
           return (
-            <div key={el.id} className="editing-stack" style={{ left: el.x, top: isMobile ? el.y : el.y - 34 }}>
+            <div
+              key={el.id}
+              className="editing-stack"
+              style={{ left: el.x * textZoom, top: el.y * textZoom - (isMobile ? 0 : 34) }}
+            >
               <div className="box-format" onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }}>
                 <button className={mode === 'latex' ? 'on' : ''} title="LaTeX mode" onClick={() => patch({ mode: 'latex' })}>ƒ LaTeX</button>
                 <button className={mode === 'text' ? 'on' : ''} title="Plain text mode" onClick={() => patch({ mode: 'text' })}>T Text</button>
@@ -589,9 +895,9 @@ export function Whiteboard({ page }: Props) {
                   <option value="'Courier New', monospace">Courier</option>
                 </select>
                 <div className="size-control" title="Text size">
-                  <button onClick={() => patch({ fontSize: Math.max(8, fontSize - 2) })} aria-label="Decrease text size">A−</button>
-                  <span>{fontSize}</span>
-                  <button onClick={() => patch({ fontSize: Math.min(72, fontSize + 2) })} aria-label="Increase text size">A+</button>
+                  <button onClick={() => patch({ fontSize: Math.max(8, baseFontSize - 2) })} aria-label="Decrease text size">A−</button>
+                  <span>{baseFontSize}</span>
+                  <button onClick={() => patch({ fontSize: Math.min(72, baseFontSize + 2) })} aria-label="Increase text size">A+</button>
                 </div>
                 <button
                   className={menuFor === el.id ? 'on' : ''}
@@ -624,7 +930,7 @@ export function Whiteboard({ page }: Props) {
               )}
               <div
                 className="text-box editing paint-box"
-                style={{ width: el.boxW ?? 340, height: el.boxH ?? 140 }}
+                style={{ width: (el.boxW ?? 340) * textZoom, height: (el.boxH ?? 140) * textZoom }}
                 onPointerDown={(e) => e.stopPropagation()}
               >
                 {controls}
@@ -653,7 +959,7 @@ export function Whiteboard({ page }: Props) {
         })}
 
         {elements.length === 0 && (
-          <p className="empty-hint">Choose a tool and tap the canvas to begin.</p>
+          <p className="empty-hint">Plot a function above, or choose a tool and tap the canvas.</p>
         )}
         </div>
 
@@ -671,18 +977,21 @@ export function Whiteboard({ page }: Props) {
           >
             <rect width={160} height={100} fill="#0b1220" />
             {boxes.map((el) => {
-              const p = miniPoint(el.x, el.y);
-              return <rect key={el.id} x={p.x} y={p.y} width={(el.boxW ?? 340) * miniScale} height={(el.boxH ?? 140) * miniScale} fill="#6366f1" fillOpacity={0.35} stroke="#818cf8" strokeWidth={0.5} />;
+              const p = miniPoint(el.x * textZoom, el.y * textZoom);
+              return <rect key={el.id} x={p.x} y={p.y} width={(el.boxW ?? 340) * textZoom * miniScale} height={(el.boxH ?? 140) * textZoom * miniScale} fill="#6366f1" fillOpacity={0.35} stroke="#818cf8" strokeWidth={0.5} />;
             })}
-            {strokes.map((stroke) => (
-              <polyline
-                key={stroke.id}
-                points={(stroke.points ?? []).map((p) => { const m = miniPoint(p.x, p.y); return `${m.x},${m.y}`; }).join(' ')}
-                fill="none"
-                stroke={stroke.color}
-                strokeWidth={0.8}
-              />
-            ))}
+            {strokes.map((stroke) => {
+              const k = scale / (stroke.zoom ?? 40);
+              return (
+                <polyline
+                  key={stroke.id}
+                  points={(stroke.points ?? []).map((p) => { const m = miniPoint(p.x * k, p.y * k); return `${m.x},${m.y}`; }).join(' ')}
+                  fill="none"
+                  stroke={stroke.color}
+                  strokeWidth={0.8}
+                />
+              );
+            })}
             <rect
               x={miniPoint(viewBounds.minX, viewBounds.minY).x}
               y={miniPoint(viewBounds.minX, viewBounds.minY).y}
