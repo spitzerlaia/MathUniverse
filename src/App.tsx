@@ -15,6 +15,25 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try { return localStorage.getItem('mu_sidebar_collapsed') === '1'; }
+    catch { return false; }
+  });
+  const [isMobile, setIsMobile] = useState(
+    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 760px)').matches,
+  );
+
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 760px)');
+    const onChange = () => setIsMobile(query.matches);
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => {
+    try { localStorage.setItem('mu_sidebar_collapsed', sidebarCollapsed ? '1' : '0'); }
+    catch { /* ignored */ }
+  }, [sidebarCollapsed]);
 
   const refreshNotebooks = useCallback(async () => {
     try {
@@ -163,7 +182,18 @@ export default function App() {
     <div className="app-shell">
       {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} />}
 
-      <aside className={drawerOpen ? 'sidebar open' : 'sidebar'}>
+      <aside className={[
+        'sidebar',
+        drawerOpen ? 'open' : '',
+        !isMobile && sidebarCollapsed ? 'collapsed' : '',
+      ].filter(Boolean).join(' ')}>
+        <button
+          className="sidebar-toggle"
+          onClick={() => setSidebarCollapsed((v) => !v)}
+          title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          aria-expanded={!sidebarCollapsed}
+        >{sidebarCollapsed ? '»' : '«'}</button>
         <div className="brand">
           <span className="brand-mark">ƒ</span>
           <div><strong>Math Universe</strong><small>Math notebook</small></div>
@@ -180,6 +210,7 @@ export default function App() {
               <button
                 key={book.id}
                 className={book.id === notebookId ? 'selected' : ''}
+                title={book.title}
                 onClick={() => {
                   setNotebookId(book.id);
                   setPageId(null);
@@ -208,6 +239,7 @@ export default function App() {
                   <button
                     key={page.id}
                     className={page.id === pageId ? 'selected' : ''}
+                    title={page.title}
                     onClick={() => {
                       setPageId(page.id);
                       setViewKey((k) => k + 1);

@@ -1,12 +1,12 @@
 # MATH UNIVERSE — Notebook (Tauri)
 
-Version **0.4.7**. Desktop and Android app whose **only module is the math notebook**. All previous modules, servers and containers were removed. The whole UI is in English.
+Version **0.4.8**. Desktop and Android app whose **only module is the math notebook**. All previous modules, servers and containers were removed. The whole UI is in English.
 
 The app icon is the same mark shown next to "Math Universe — Math notebook": the `ƒ` on an indigo-to-cyan gradient.
 
 ## Qué incluye
 
-- **Cuadernos** con crear / renombrar / eliminar.
+- **Cuadernos** con crear / renombrar / eliminar. La barra lateral de escritorio es plegable (botón `«`/`»`); en móvil sigue siendo un cajón con el botón ☰.
 - **Páginas-pizarra** con crear / renombrar / eliminar.
 - **Lienzo** con lápiz, borrador que borra solo el trazo tocado, cursor circular y control de grosor/color.
 - **Caja tipo Paint y transparente**: sobre el lienzo solo se ve el contenido renderizado, sin borde ni fondo. Al hacer clic aparece el editor sin marco; al hacer clic fuera solo queda el texto.
@@ -53,7 +53,7 @@ npx tauri android build      # release (unsigned) + AAB
 npx tauri android build --debug  # signed debug APK
 
 # Signed release APK generated in this workspace:
-src-tauri/gen/android/app/build/outputs/apk/universal/math-universe-0.4.7.apk
+src-tauri/gen/android/app/build/outputs/apk/universal/math-universe-0.4.8.apk
 # Signing keystore: android-release.jks (password: mathuniverse) — keep it private and change it for real releases.
 ```
 
