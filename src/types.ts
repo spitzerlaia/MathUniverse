@@ -41,4 +41,6 @@ export interface BoardElement {
   visible?: boolean;
   /** Zoom (px per unit) at which a stroke was drawn, so it scales with the graph. */
   zoom?: number;
+  /** Elements sharing a group id move and are selected together. */
+  groupId?: string;
 }

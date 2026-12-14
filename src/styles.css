@@ -236,17 +236,6 @@ button.primary { background: var(--brand); border: 0; color: white; padding: 11p
   -webkit-user-select: none;
 }
 .rendered-text .katex { font-size: 1.05em; }
-.box-tools {
-  position: absolute; top: -22px; left: 0;
-  display: flex; gap: 2px; opacity: 0; transition: opacity .15s;
-}
-.text-box:hover .box-tools, .text-content:hover .box-tools { opacity: 1; }
-.box-tools button {
-  border: 0; background: #0e1526; color: var(--muted);
-  font-size: 12px; padding: 2px 6px; border-radius: 5px;
-}
-.box-tools button.on { color: #67e8f9; }
-.box-tools .danger { color: #fda4af; }
 .resize-handle {
   position: absolute; right: -2px; bottom: -2px; width: 12px; height: 12px;
   border-right: 2px solid #818cf8; border-bottom: 2px solid #818cf8;
@@ -254,6 +243,33 @@ button.primary { background: var(--brand); border: 0; color: white; padding: 11p
 }
 .text-box.paint-box .resize-handle { opacity: 1; }
 .text-content:hover .resize-handle { opacity: 1; }
+
+.selection-box {
+  position: absolute; z-index: 6;
+  border: 1px dashed #a5b4fc;
+  background: rgba(99, 102, 241, .06);
+  /* Let clicks fall through to the canvas so a selected item can be
+     clicked and dragged again, not just on the first selection. */
+  pointer-events: none;
+}
+.selection-actions {
+  position: absolute; right: 0; top: -26px;
+  display: flex; gap: 4px; pointer-events: auto;
+}
+.selection-actions button {
+  min-height: 22px; padding: 2px 8px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: #0e1526; color: #c7d2fe; font-size: 11px; line-height: 1;
+}
+.selection-actions button:hover { border-color: var(--brand); }
+.selection-actions .selection-delete { border-color: #fb7185; color: #fda4af; font-size: 14px; }
+.selection-actions .selection-delete:hover { background: #3b1224; }
+.selection-box.grouped { border-color: #34d399; background: rgba(52, 211, 153, .06); }
+.selection-box .resize-handle { opacity: 1; pointer-events: auto; }
+.marquee {
+  position: absolute; z-index: 7; pointer-events: none;
+  border: 1px dashed #67e8f9; background: rgba(34, 211, 238, .08);
+}
 
 .box-format { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 4px 6px; }
 .box-format button, .box-format select {

@@ -23,7 +23,7 @@ const MATRIX_SNIPPETS = [
   { label: 'det', latex: '\\begin{vmatrix} a & b \\\\ c & d \\end{vmatrix}' },
   { label: 'cases', latex: '\\begin{cases} x & x \\ge 0 \\\\ -x & x < 0 \\end{cases}' },
 ];
-type Tool = 'pen' | 'eraser' | 'text' | 'pan';
+type Tool = 'select' | 'pen' | 'eraser' | 'text';
 
 function sanitize(value: string): BoardElement[] {
   try {
@@ -59,6 +59,7 @@ export function Whiteboard({ page }: Props) {
   const [size, setSize] = useState(4);
   const [cursor, setCursor] = useState<Point | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [selection, setSelection] = useState<string[]>([]);
   const [saved, setSaved] = useState(false);
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [menuFor, setMenuFor] = useState<string | null>(null);
@@ -80,9 +81,15 @@ export function Whiteboard({ page }: Props) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const drawingRef = useRef<BoardElement | null>(null);
   const erasingRef = useRef(false);
-  const draggingRef = useRef<{ id: string; dx: number; dy: number } | null>(null);
+  const selectionDragRef = useRef<{ start: Point; originals: BoardElement[] } | null>(null);
+  const marqueeRef = useRef<{ start: Point; current: Point } | null>(null);
+  const [marquee, setMarquee] = useState<{ start: Point; current: Point } | null>(null);
   const resizingRef = useRef<{ id: string; x: number; y: number; w: number; h: number } | null>(null);
   const panningRef = useRef<{ clientX: number; clientY: number; x: number; y: number } | null>(null);
+  const pointersRef = useRef(new Map<number, Point>());
+  const pinchRef = useRef<{ dist: number; center: Point; scale: number; pan: Point } | null>(null);
+  const gestureHistoryRef = useRef(false);
+  const textCreatedRef = useRef<string | null>(null);
   const mathRefs = useRef<Record<string, MathLiveHandle | null>>({});
   const firstRender = useRef(true);
   const centeredFor = useRef<string | null>(null);
@@ -194,6 +201,116 @@ export function Whiteboard({ page }: Props) {
     return { x: e.clientX - rect.left - pan.x, y: e.clientY - rect.top - pan.y };
   };
 
+  const screenPoint = (e: React.PointerEvent): Point => {
+    const rect = canvasRef.current!.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+  };
+
+  const hitTest = (p: Point): BoardElement | null => {
+    for (let i = elements.length - 1; i >= 0; i -= 1) {
+      const el = elements[i];
+      if (el.type === 'text') {
+        const x = el.x * textZoom;
+        const y = el.y * textZoom;
+        const w = (el.boxW ?? 340) * textZoom;
+        const h = (el.boxH ?? 140) * textZoom;
+        if (p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h) return el;
+      } else if (el.type === 'stroke') {
+        const k = scale / (el.zoom ?? 40);
+        const radius = Math.max(10, ((el.width ?? 4) * k) / 2 + 6);
+        const pts = el.points ?? [];
+        for (let j = 1; j < pts.length; j += 1) {
+          const a = { x: pts[j - 1].x * k, y: pts[j - 1].y * k };
+          const b = { x: pts[j].x * k, y: pts[j].y * k };
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len2 = dx * dx + dy * dy;
+          const t = len2 ? Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2)) : 0;
+          if (Math.hypot(p.x - (a.x + dx * t), p.y - (a.y + dy * t)) <= radius) return el;
+        }
+      }
+    }
+    return null;
+  };
+
+  const elementBounds = (el: BoardElement) => {
+    if (el.type === 'text') {
+      return {
+        x: el.x * textZoom, y: el.y * textZoom,
+        w: (el.boxW ?? 340) * textZoom, h: (el.boxH ?? 140) * textZoom,
+      };
+    }
+    const k = scale / (el.zoom ?? 40);
+    const pts = (el.points ?? []).map((pt) => ({ x: pt.x * k, y: pt.y * k }));
+    if (!pts.length) return { x: 0, y: 0, w: 0, h: 0 };
+    const pad = Math.max(6, ((el.width ?? 4) * k) / 2 + 4);
+    const minX = Math.min(...pts.map((pt) => pt.x)) - pad;
+    const minY = Math.min(...pts.map((pt) => pt.y)) - pad;
+    return {
+      x: minX, y: minY,
+      w: Math.max(...pts.map((pt) => pt.x)) - minX + pad,
+      h: Math.max(...pts.map((pt) => pt.y)) - minY + pad,
+    };
+  };
+
+  const selectIds = (ids: string[]): string[] => {
+    const groups = new Set(ids.map((id) => elements.find((el) => el.id === id)?.groupId)
+      .filter((g): g is string => !!g));
+    const result = groups.size
+      ? elements.filter((el) => el.groupId && groups.has(el.groupId)).map((el) => el.id)
+      : ids;
+    setSelection(result);
+    return result;
+  };
+
+  // Two fingers cancel whatever single-finger gesture had started, then zoom
+  // around the midpoint while keeping that point anchored to the graph.
+  const beginPinch = () => {
+    const pts = [...pointersRef.current.values()];
+    if (pts.length < 2) return;
+    const [a, b] = pts;
+    if (gestureHistoryRef.current) {
+      setHistory((prev) => prev.slice(0, -1));
+      gestureHistoryRef.current = false;
+    }
+    if (drawingRef.current) {
+      const id = drawingRef.current.id;
+      drawingRef.current = null;
+      setElements((prev) => prev.filter((x) => x.id !== id));
+    }
+    if (textCreatedRef.current) {
+      const id = textCreatedRef.current;
+      textCreatedRef.current = null;
+      setElements((prev) => prev.filter((x) => x.id !== id || (x.text ?? '').length > 0));
+      setEditingId(null);
+    }
+    erasingRef.current = false;
+    selectionDragRef.current = null;
+    resizingRef.current = null;
+    panningRef.current = null;
+    stopHold();
+    setCursor(null);
+    pinchRef.current = {
+      dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+      scale,
+      pan,
+    };
+  };
+
+  const updatePinch = () => {
+    const start = pinchRef.current;
+    if (!start || pointersRef.current.size < 2) return;
+    const [a, b] = [...pointersRef.current.values()];
+    const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+    const center = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const next = Math.min(400, Math.max(5, start.scale * (dist / start.dist)));
+    const worldX = start.center.x - start.pan.x;
+    const worldY = start.center.y - start.pan.y;
+    setPan({ x: center.x - (worldX * next) / start.scale, y: center.y - (worldY * next) / start.scale });
+    setScale(next);
+  };
+
   const pushHistory = (current: BoardElement[]) => {
     setHistory((prev) => [...prev.slice(-40), current]);
     setRedo([]);
@@ -203,6 +320,30 @@ export function Whiteboard({ page }: Props) {
     pushHistory(elements);
     setElements(next);
   };
+
+  useEffect(() => {
+    if (!selection.length || editingId) return;
+    const onKey = (event: KeyboardEvent) => {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && (['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName) || active.isContentEditable)) return;
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'g') {
+        event.preventDefault();
+        if (event.shiftKey) {
+          commit(elements.map((el) => selection.includes(el.id) ? { ...el, groupId: undefined } : el));
+        } else if (selection.length >= 2) {
+          const groupId = crypto.randomUUID();
+          commit(elements.map((el) => selection.includes(el.id) ? { ...el, groupId } : el));
+        }
+        return;
+      }
+      if (event.key !== 'Delete' && event.key !== 'Backspace') return;
+      event.preventDefault();
+      commit(elements.filter((el) => !selection.includes(el.id)));
+      setSelection([]);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [selection, editingId, elements]);
 
   const eraseAt = (p: Point) => {
     let changed = false;
@@ -234,10 +375,16 @@ export function Whiteboard({ page }: Props) {
   };
 
   function onDown(e: React.PointerEvent<HTMLDivElement>) {
-    // El pan nunca cierra el cuadro en edición: se puede mover la vista
-    // mientras se sigue escribiendo. Cualquier otro toque fuera del cuadro
-    // sí quita el foco, y no dibuja para evitar trazos accidentales.
-    if (tool === 'pan') {
+    if (e.pointerType === 'touch') {
+      pointersRef.current.set(e.pointerId, screenPoint(e));
+      try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignored */ }
+      if (pointersRef.current.size === 2) { beginPinch(); return; }
+      if (pointersRef.current.size > 2) return;
+    }
+    // El desplazamiento ya no es una herramienta: botón central del ratón
+    // o arrastrar con dos dedos (el pellizco controla el zoom).
+    if (e.button === 1) {
+      e.preventDefault();
       panningRef.current = { clientX: e.clientX, clientY: e.clientY, x: pan.x, y: pan.y };
       try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignored */ }
       return;
@@ -249,9 +396,27 @@ export function Whiteboard({ page }: Props) {
       return;
     }
     const p = pointFrom(e);
+    if (tool === 'select') {
+      const hit = hitTest(p);
+      if (hit) {
+        const ids = selectIds(selection.includes(hit.id) ? selection : [hit.id]);
+        pushHistory(elements);
+        gestureHistoryRef.current = true;
+        selectionDragRef.current = {
+          start: p,
+          originals: elements.filter((el) => ids.includes(el.id)),
+        };
+      } else {
+        setSelection([]);
+        marqueeRef.current = { start: p, current: p };
+        setMarquee({ start: p, current: p });
+      }
+      return;
+    }
     if (tool === 'pen') {
       setCursor(p);
       pushHistory(elements);
+      gestureHistoryRef.current = true;
       drawingRef.current = {
         id: crypto.randomUUID(), type: 'stroke', x: 0, y: 0,
         points: [p], color, width: size, zoom: scale,
@@ -261,6 +426,7 @@ export function Whiteboard({ page }: Props) {
     if (tool === 'eraser') {
       setCursor(p);
       pushHistory(elements);
+      gestureHistoryRef.current = true;
       erasingRef.current = true;
       eraseAt(p);
       return;
@@ -274,16 +440,48 @@ export function Whiteboard({ page }: Props) {
         mode: 'latex', fontSize: 15, fontFamily: 'Inter, sans-serif', textColor: '#e8edf8',
         boxW, boxH: 140,
       }]);
+      textCreatedRef.current = id;
       setEditingId(id);
     }
   }
 
   function onMove(e: React.PointerEvent<HTMLDivElement>) {
+    if (e.pointerType === 'touch' && pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, screenPoint(e));
+    }
+    if (pinchRef.current) { updatePinch(); return; }
     const p = pointFrom(e);
     if (tool === 'pen' || tool === 'eraser') setCursor(p);
     if (panningRef.current) {
       const p = panningRef.current;
       setPan({ x: p.x + e.clientX - p.clientX, y: p.y + e.clientY - p.clientY });
+      return;
+    }
+    if (marqueeRef.current) {
+      const next = { start: marqueeRef.current.start, current: p };
+      marqueeRef.current = next;
+      setMarquee(next);
+      return;
+    }
+    if (selectionDragRef.current) {
+      const d = selectionDragRef.current;
+      const dx = p.x - d.start.x;
+      const dy = p.y - d.start.y;
+      const moved = new Map(d.originals.map((el) => [el.id, el]));
+      setElements((prev) => prev.map((el) => {
+        const original = moved.get(el.id);
+        if (!original) return el;
+        if (el.type === 'text') {
+          return { ...el, x: original.x + dx / textZoom, y: original.y + dy / textZoom };
+        }
+        const k = scale / (original.zoom ?? 40);
+        return {
+          ...el,
+          points: (original.points ?? []).map((pt) => ({
+            x: pt.x + dx / k, y: pt.y + dy / k,
+          })),
+        };
+      }));
       return;
     }
     if (resizingRef.current) {
@@ -294,13 +492,6 @@ export function Whiteboard({ page }: Props) {
       return;
     }
     if (erasingRef.current) { eraseAt(p); return; }
-    if (draggingRef.current) {
-      const d = draggingRef.current;
-      setElements((prev) => prev.map((el) => el.id === d.id
-        ? { ...el, x: (p.x - d.dx) / textZoom, y: (p.y - d.dy) / textZoom }
-        : el));
-      return;
-    }
     if (drawingRef.current) {
       const stroke = drawingRef.current;
       stroke.points?.push(p);
@@ -308,14 +499,46 @@ export function Whiteboard({ page }: Props) {
     }
   }
 
-  function onUp() {
+  function onUp(e?: React.PointerEvent<HTMLDivElement>) {
+    if (e && pointersRef.current.has(e.pointerId)) pointersRef.current.delete(e.pointerId);
+    if (pinchRef.current) {
+      if (pointersRef.current.size < 2) pinchRef.current = null;
+      drawingRef.current = null;
+      erasingRef.current = false;
+        selectionDragRef.current = null;
+      resizingRef.current = null;
+      panningRef.current = null;
+      marqueeRef.current = null;
+      setMarquee(null);
+      gestureHistoryRef.current = false;
+      textCreatedRef.current = null;
+      return;
+    }
+    if (marqueeRef.current) {
+      const { start, current } = marqueeRef.current;
+      marqueeRef.current = null;
+      setMarquee(null);
+      const box = {
+        x: Math.min(start.x, current.x), y: Math.min(start.y, current.y),
+        w: Math.abs(current.x - start.x), h: Math.abs(current.y - start.y),
+      };
+      if (box.w > 4 || box.h > 4) {
+        selectIds(elements.filter((el) => {
+          const b = elementBounds(el);
+          return b.x < box.x + box.w && b.x + b.w > box.x &&
+            b.y < box.y + box.h && b.y + b.h > box.y;
+        }).map((el) => el.id));
+      }
+    }
+    gestureHistoryRef.current = false;
+    textCreatedRef.current = null;
     if (drawingRef.current) {
       const stroke = drawingRef.current;
       drawingRef.current = null;
       setElements((prev) => [...prev.filter((x) => x.id !== stroke.id), stroke]);
     }
     erasingRef.current = false;
-    draggingRef.current = null;
+    selectionDragRef.current = null;
     resizingRef.current = null;
     panningRef.current = null;
   }
@@ -369,6 +592,21 @@ export function Whiteboard({ page }: Props) {
 
   const strokes = elements.filter((el) => el.type === 'stroke');
   const boxes = elements.filter((el) => el.type === 'text');
+
+  const selectedEls = elements.filter((el) => selection.includes(el.id));
+  const selectionBounds = (() => {
+    if (!selectedEls.length) return null;
+    const parts = selectedEls.map(elementBounds);
+    const x = Math.min(...parts.map((b) => b.x));
+    const y = Math.min(...parts.map((b) => b.y));
+    return {
+      x, y,
+      w: Math.max(...parts.map((b) => b.x + b.w)) - x,
+      h: Math.max(...parts.map((b) => b.y + b.h)) - y,
+    };
+  })();
+  const groupedSelection = selectedEls.length > 1 &&
+    selectedEls.every((el) => el.groupId && el.groupId === selectedEls[0].groupId);
 
   const content = contentBounds();
   const viewBounds = { minX: -pan.x, minY: -pan.y, maxX: -pan.x + canvasSize.w, maxY: -pan.y + canvasSize.h };
@@ -513,10 +751,10 @@ export function Whiteboard({ page }: Props) {
   return (
     <div className="whiteboard-wrap">
       <div className="toolbar desktop-toolbar">
+        <button className={tool === 'select' ? 'active' : ''} onClick={() => setTool('select')} title="Select, move and resize elements">▣ Select</button>
         <button className={tool === 'pen' ? 'active' : ''} onClick={() => setTool('pen')}>✎ Draw</button>
         <button className={tool === 'eraser' ? 'active' : ''} onClick={() => setTool('eraser')}>◇ Erase</button>
         <button className={tool === 'text' ? 'active' : ''} onClick={() => setTool('text')}>T Text</button>
-        <button className={tool === 'pan' ? 'active' : ''} onClick={() => setTool('pan')} title="Pan (move canvas without editing)">✋ Pan</button>
         <span className="separator" />
         {COLORS.map((c) => (
           <button key={c} className="color" style={{ background: c, outlineColor: color === c ? '#fff' : 'transparent' }} onClick={() => setColor(c)} aria-label={`Color ${c}`} />
@@ -699,13 +937,14 @@ export function Whiteboard({ page }: Props) {
         className="canvas"
         style={{
           height: '100%',
-          cursor: tool === 'pan' ? 'grab' : tool === 'pen' || tool === 'eraser' ? 'none' : 'crosshair',
+          cursor: tool === 'pen' || tool === 'eraser' ? 'none' : tool === 'select' ? 'default' : 'crosshair',
         }}
         onPointerDown={onDown}
         onPointerMove={onMove}
         onPointerUp={onUp}
         onPointerCancel={onUp}
-        onPointerLeave={() => { onUp(); setCursor(null); }}
+        onPointerLeave={(e) => { onUp(e); setCursor(null); }}
+        onAuxClick={(e) => e.preventDefault()}
       >
         <button
           className="graph-launch"
@@ -789,6 +1028,71 @@ export function Whiteboard({ page }: Props) {
           })}
         </svg>
 
+        {tool === 'select' && selectedEls.length > 0 && selectionBounds && (
+          <div
+            className={groupedSelection ? 'selection-box grouped' : 'selection-box'}
+            style={{
+              left: selectionBounds.x, top: selectionBounds.y,
+              width: selectionBounds.w, height: selectionBounds.h,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="selection-actions">
+              {selection.length >= 2 && !groupedSelection && (
+                <button
+                  title="Group (Ctrl+G)"
+                  onClick={() => {
+                    const groupId = crypto.randomUUID();
+                    commit(elements.map((el) => selection.includes(el.id) ? { ...el, groupId } : el));
+                  }}
+                >▣ Group</button>
+              )}
+              {groupedSelection && (
+                <button
+                  title="Ungroup (Ctrl+Shift+G)"
+                  onClick={() => {
+                    commit(elements.map((el) => selection.includes(el.id) ? { ...el, groupId: undefined } : el));
+                  }}
+                >▢ Ungroup</button>
+              )}
+              <button
+                className="selection-delete"
+                title="Delete selected (Del)"
+                onClick={() => { commit(elements.filter((el) => !selection.includes(el.id))); setSelection([]); }}
+              >×</button>
+            </div>
+            {selectedEls.length === 1 && selectedEls[0].type === 'text' && (
+              <div
+                className="resize-handle"
+                title="Resize"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  const p = pointFrom(e);
+                  pushHistory(elements);
+                  gestureHistoryRef.current = true;
+                  resizingRef.current = {
+                    id: selectedEls[0].id, x: p.x, y: p.y,
+                    w: selectedEls[0].boxW ?? 340, h: selectedEls[0].boxH ?? 140,
+                  };
+                  try { canvasRef.current?.setPointerCapture(e.pointerId); } catch { /* ignored */ }
+                }}
+              />
+            )}
+          </div>
+        )}
+
+        {tool === 'select' && marquee && (
+          <div
+            className="marquee"
+            style={{
+              left: Math.min(marquee.start.x, marquee.current.x),
+              top: Math.min(marquee.start.y, marquee.current.y),
+              width: Math.abs(marquee.current.x - marquee.start.x),
+              height: Math.abs(marquee.current.y - marquee.start.y),
+            }}
+          />
+        )}
+
         {(tool === 'pen' || tool === 'eraser') && cursor && (
           <div
             className="brush-cursor"
@@ -813,30 +1117,6 @@ export function Whiteboard({ page }: Props) {
             left: el.x * textZoom, top: el.y * textZoom,
             width: (el.boxW ?? 340) * textZoom, minHeight: (el.boxH ?? 140) * textZoom,
           };
-          const controls = (
-            <div className="box-tools" onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); }}>
-              <button
-                className="drag"
-                title="Drag"
-                onPointerDown={(e) => {
-                  e.preventDefault();
-                  const p = pointFrom(e);
-                  pushHistory(elements);
-                  draggingRef.current = {
-                    id: el.id,
-                    dx: p.x - el.x * textZoom,
-                    dy: p.y - el.y * textZoom,
-                  };
-                  try { canvasRef.current?.setPointerCapture(e.pointerId); } catch { /* ignored */ }
-                }}
-              >⠿</button>
-              <button
-                title="Delete box"
-                className="danger"
-                onClick={() => commit(elements.filter((x) => x.id !== el.id))}
-              >×</button>
-            </div>
-          );
           const resizeHandle = (
             <div
               className="resize-handle"
@@ -845,6 +1125,7 @@ export function Whiteboard({ page }: Props) {
                 e.preventDefault();
                 const p = pointFrom(e);
                 pushHistory(elements);
+                gestureHistoryRef.current = true;
                 resizingRef.current = {
                   id: el.id,
                   x: p.x,
@@ -863,9 +1144,12 @@ export function Whiteboard({ page }: Props) {
                 key={el.id}
                 className="text-content"
                 style={{ ...boxStyle, color: textColor }}
-                onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => { pushHistory(elements); setEditingId(el.id); }}
-                title="Click to edit"
+                onPointerDown={(e) => { if (tool !== 'select') e.stopPropagation(); }}
+                onClick={() => { if (tool !== 'select') { pushHistory(elements); setEditingId(el.id); } }}
+                onDoubleClick={() => {
+                  if (tool === 'select') { pushHistory(elements); setEditingId(el.id); setSelection([]); }
+                }}
+                title={tool === 'select' ? 'Double click to edit' : 'Click to edit'}
               >
                 {mode === 'text' ? (
                   <div className="whitespace-pre-wrap" style={{ fontFamily, fontSize, color: textColor }}>
@@ -874,7 +1158,6 @@ export function Whiteboard({ page }: Props) {
                 ) : (
                   <RenderedText text={asDelimitedLatex(el.text ?? '')} fontSize={fontSize} />
                 )}
-                {controls}
               </div>
             );
           }
@@ -933,7 +1216,6 @@ export function Whiteboard({ page }: Props) {
                 style={{ width: (el.boxW ?? 340) * textZoom, height: (el.boxH ?? 140) * textZoom }}
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                {controls}
                 {mode === 'latex' ? (
                   <MathLiveBox
                     ref={(handle) => { mathRefs.current[el.id] = handle; }}
@@ -1037,6 +1319,9 @@ export function Whiteboard({ page }: Props) {
             </div>
           )}
           <div className="dock-row">
+            <button className={tool === 'select' ? 'active' : ''} onClick={() => setTool('select')}>
+              <span>▣</span><small>Select</small>
+            </button>
             <button className={tool === 'pen' ? 'active' : ''} onClick={() => setTool('pen')}>
               <span>✎</span><small>Draw</small>
             </button>
@@ -1045,9 +1330,6 @@ export function Whiteboard({ page }: Props) {
             </button>
             <button className={tool === 'text' ? 'active' : ''} onClick={() => setTool('text')}>
               <span>T</span><small>Text</small>
-            </button>
-            <button className={tool === 'pan' ? 'active' : ''} onClick={() => setTool('pan')}>
-              <span>✋</span><small>Pan</small>
             </button>
             <button className={styleOpen ? 'active' : ''} onClick={() => setStyleOpen((v) => !v)}>
               <span className="dock-swatch" style={{ background: color }} />
